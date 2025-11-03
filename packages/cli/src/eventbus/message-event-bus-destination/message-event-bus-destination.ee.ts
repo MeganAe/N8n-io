@@ -1,4 +1,5 @@
 import { Logger } from '@n8n/backend-common';
+import { Time } from '@n8n/constants';
 import { EventDestinationsRepository } from '@n8n/db';
 import { Container } from '@n8n/di';
 import type { INodeCredentials, MessageEventBusDestinationOptions } from 'n8n-workflow';
@@ -6,6 +7,7 @@ import { MessageEventBusDestinationTypeNames } from 'n8n-workflow';
 import { v4 as uuid } from 'uuid';
 
 import { License } from '@/license';
+import { CircuitBreaker } from '@/utils/circuit-breaker';
 
 import type { EventMessageTypes } from '../event-message-classes';
 import type { AbstractEventMessage } from '../event-message-classes/abstract-event-message';
@@ -23,6 +25,8 @@ export abstract class MessageEventBusDestination implements MessageEventBusDesti
 
 	protected readonly license: License;
 
+	protected circuitBreakerInstance: CircuitBreaker;
+
 	__type: MessageEventBusDestinationTypeNames;
 
 	label: string;
@@ -39,6 +43,21 @@ export abstract class MessageEventBusDestination implements MessageEventBusDesti
 		// @TODO: Use DI
 		this.logger = Container.get(Logger);
 		this.license = Container.get(License);
+
+		const maxDuration = options.circuitBreaker?.maxDuration ?? 3 * Time.minutes.toMilliseconds;
+		const maxFailures = options.circuitBreaker?.maxFailures ?? 5;
+		const halfOpenRequests = options.circuitBreaker?.halfOpenRequests ?? 2;
+		const failureWindow = options.circuitBreaker?.failureWindow ?? 1 * Time.minutes.toMilliseconds;
+		const maxConcurrentHalfOpenRequests =
+			options.circuitBreaker?.maxConcurrentHalfOpenRequests ?? 1;
+
+		this.circuitBreakerInstance = new CircuitBreaker(
+			maxDuration,
+			maxFailures,
+			halfOpenRequests,
+			failureWindow,
+			maxConcurrentHalfOpenRequests,
+		);
 
 		this.eventBusInstance = eventBusInstance;
 		this.id = !options.id || options.id.length !== 36 ? uuid() : options.id;
@@ -59,7 +78,16 @@ export abstract class MessageEventBusDestination implements MessageEventBusDesti
 					msg: EventMessageTypes,
 					confirmCallback: (message: EventMessageTypes, src: EventMessageConfirmSource) => void,
 				) => {
-					await this.receiveFromEventBus({ msg, confirmCallback });
+					try {
+						await this.circuitBreakerInstance.execute(async () => {
+							await this.receiveFromEventBus({ msg, confirmCallback });
+						});
+					} catch (error) {
+						this.logger.error(
+							`${this.__type}(${this.id}) event destination ${this.label} failed to send message`,
+							{ error },
+						);
+					}
 				},
 			);
 			this.logger.debug(`${this.id} listener started`);
