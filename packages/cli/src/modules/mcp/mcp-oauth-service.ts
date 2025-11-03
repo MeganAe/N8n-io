@@ -10,13 +10,18 @@ import {
 	OAuthTokenRevocationRequest,
 } from '@modelcontextprotocol/sdk/shared/auth';
 import { Logger } from '@n8n/backend-common';
+import { OAuthClient } from '@n8n/db';
 import { Service } from '@n8n/di';
 import { Response } from 'express';
 
 import { McpOAuthAuthorizationCodeService } from './mcp-oauth-authorization-code.service';
 import { McpOAuthTokenService } from './mcp-oauth-token.service';
+import { AccessTokenRepository } from './oauth-access-token.repository';
+import { AuthorizationCodeRepository } from './oauth-authorization-code.repository';
 import { OAuthClientRepository } from './oauth-client.repository';
+import { RefreshTokenRepository } from './oauth-refresh-token.repository';
 import { OAuthSessionService } from './oauth-session.service';
+import { UserConsentRepository } from './oauth-user-consent.repository';
 
 export const SUPPORTED_SCOPES = ['tool:listWorkflows', 'tool:getWorkflowDetails'];
 
@@ -32,6 +37,10 @@ export class McpOAuthService implements OAuthServerProvider {
 		private readonly oauthClientRepository: OAuthClientRepository,
 		private readonly tokenService: McpOAuthTokenService,
 		private readonly authorizationCodeService: McpOAuthAuthorizationCodeService,
+		private readonly accessTokenRepository: AccessTokenRepository,
+		private readonly refreshTokenRepository: RefreshTokenRepository,
+		private readonly authorizationCodeRepository: AuthorizationCodeRepository,
+		private readonly userConsentRepository: UserConsentRepository,
 	) {}
 
 	get clientsStore(): OAuthRegisteredClientsStore {
@@ -185,6 +194,53 @@ export class McpOAuthService implements OAuthServerProvider {
 
 		this.logger.debug('Token revocation requested for unknown token', {
 			clientId: client.client_id,
+		});
+	}
+
+	/**
+	 * Get all OAuth clients (excluding sensitive data)
+	 */
+	async getAllClients(): Promise<
+		Array<Omit<OAuthClient, 'clientSecret' | 'clientSecretExpiresAt' | 'setUpdateDate'>>
+	> {
+		const clients = await this.oauthClientRepository.find({
+			order: {
+				createdAt: 'DESC',
+			},
+		});
+
+		// Remove sensitive data before returning
+		return clients.map((client) => {
+			const { clientSecret, clientSecretExpiresAt, ...sanitizedClient } = client;
+			return sanitizedClient;
+		});
+	}
+
+	/**
+	 * Delete an OAuth client and all related data
+	 */
+	async deleteClient(clientId: string): Promise<void> {
+		// First check if the client exists
+		const client = await this.oauthClientRepository.findOne({
+			where: { id: clientId },
+		});
+
+		if (!client) {
+			throw new Error(`OAuth client with ID ${clientId} not found`);
+		}
+
+		this.logger.info('Deleting OAuth client and related data', { clientId });
+
+		// Cascade delete related entities
+		await this.accessTokenRepository.delete({ clientId });
+		await this.refreshTokenRepository.delete({ clientId });
+		await this.authorizationCodeRepository.delete({ clientId });
+		await this.userConsentRepository.delete({ clientId });
+		await this.oauthClientRepository.delete({ id: clientId });
+
+		this.logger.info('OAuth client deleted successfully', {
+			clientId,
+			clientName: client.name,
 		});
 	}
 }
